@@ -1,63 +1,80 @@
 # CONF1DENCE + W emulator
 
 A self-contained copy of the CONF1DENCE package **with the W emulator added**, meant to be dropped onto another
-machine. It does **not** modify the original CONF1DENCE working copy — this is a separate bundle.
+machine. It does **not** modify the original CONF1DENCE working copy; this is a separate bundle.
 
-W is the EEP-conditioned DSEE emulator (a conditional neural spline flow) that was the best per-point model in our
-tests: it maps 22 stellar physics parameters + an EEP (equivalent evolutionary point) + the initial mass to
-`log_Teff, log_g, log_L, log_R, central He4, He-core mass`.
+W is the EEP-conditioned DSEE emulator, a conditional neural spline flow. It maps 22 stellar physics parameters + an EEP
+(equivalent evolutionary point) + the initial mass to `log_Teff, log_g, log_L, log_R, central He4, He-core mass`.
+
+## Two versions
+
+| `version` | model | EEP tags / range | weights | age head |
+|---|---|---|---|---|
+| **`v14`** (default) | **W v1.4 ("DSEE v2")**, the long run, 191 of 350 GPU-h (2026-11-17) | pyeep 1.4, EEP 202–1055 (ZAMS → RGB tip) | `data/model/DSEE_W_v14/W_v14.pt` | `age_head_v6.pt` (or `_v7`) |
+| `v12` | W on the pyeep-1.2 tags (October 2026) | pyeep 1.2, EEP 202–605 | `data/model/DSEE_W_eep/best_rmse.pt` | `age_head_v4.pt` |
+
+The two use different EEP numbering, so a model always goes with its own format file and age head. `version=` does
+that for you. Details, accuracy and caveats: `data/model/DSEE_W_v14/README.md` (v1.4) and
+`data/model/DSEE_W_eep/README.md` (v1.2).
 
 ## What's here
 
 ```
 predict_W.py                         stand-alone loader + predictor (only needs torch, zuko, numpy)
-data/model/DSEE_W_eep/
-    best_rmse.pt                     the W weights (zuko NSF, 10 transforms x [256]*10)
-    age_head_v4.pt                   small MLP: physics + EEP + mass -> log age (optional, for ages)
-    config.json                      architecture + which context columns W uses
-    README.md                        details and caveats
-data/format/DSEE_mcdsep_eep_format.json   the input/output normalisation W was trained with (required)
+isochrone_W.py                       fixed-age isochrones, the exact production recipe
+data/model/DSEE_W_v14/               W v1.4: W_v14.pt, age_head_v6.pt, age_head_v7.pt, config.json, README.md
+data/model/DSEE_W_eep/               W (pyeep 1.2): best_rmse.pt, age_head_v4.pt, config.json, README.md
+data/format/DSEE_mcdsep_eep14_format.json   normalisation for v1.4 (required)
+data/format/DSEE_mcdsep_eep_format.json     normalisation for v1.2 (required)
 CONF1DENCE/ setup.py README.md LICENSE    the package source (pip-installable), for the rest of the pipeline
-scripts/dsee_train/                  the trainer used for W (train_dsee.py, flow_matching.py, shard_dataset.py),
-                                     for reproducibility and for training new variants
+scripts/dsee_train/                  the trainer (train_dsee.py, flow_matching.py, shard_dataset.py), for reproducibility
 ```
-The large original models (OG, etc.) and the raw shards are **not** included — only W.
+The large original models (OG, etc.) and the raw shards are **not** included, only W.
 
-
-> **Version note:** W was trained with **zuko 1.2.0**. A different zuko version loads the same weights without error but produces WRONG curves ("valid-looking but bad" isochrones) -- this is the usual cause. Check with `python -c "import zuko; print(zuko.__version__)"`; if it is not 1.2.0, run `pip install "zuko==1.2.0"`.
+> **Version note:** W was trained with **zuko 1.2.0**. A different zuko version loads the same weights without error
+> but produces WRONG curves ("valid-looking but bad" isochrones). This is the usual cause of bad output. Check with
+> `python -c "import zuko; print(zuko.__version__)"`; if it is not 1.2.0, run `pip install "zuko==1.2.0"`.
 
 ## Use it (no install needed for prediction)
 
 ```bash
 pip install torch "zuko==1.2.0" numpy          # the only requirements for predict_W.py
-python predict_W.py --eep 202:605:1 --mass 0.85          # a 0.85 Msun track, default physics
-python predict_W.py --eep 300,400,491,550 --mass 0.8 --out pred.npz
+python predict_W.py --eep 202:1055:1 --mass 0.85                      # W v1.4: a 0.85 Msun track, default physics
+python predict_W.py --eep 300,454,626,1017 --mass 0.8 --age           # + ages from the age head
 python predict_W.py --eep 400 --mass 1.0 --set FeH=-1.0 "Mixing Length=1.9"   # your own physics
+python predict_W.py --version v12 --eep 202:605:1 --mass 0.85         # the older pyeep-1.2 W
 ```
 
 As a library:
 ```python
-from predict_W import WEmulator
-W = WEmulator()                                   # loads data/model/DSEE_W_eep/best_rmse.pt + the format
-out = W.predict(eep=[400, 491, 550], mass=0.8)    # dict of central predictions: out["log_Teff"], out["log_L"], ...
+from predict_W import WEmulator, AgeHead
+W = WEmulator()                                   # W v1.4 (WEmulator(version="v12") for the older one)
+out = W.predict(eep=[300, 454, 626], mass=0.8)    # dict of central predictions: out["log_Teff"], out["log_L"], ...
+age = AgeHead().age_gyr([300, 454, 626], 0.8, W.fmt["label_default"][:22])
 ```
 
-`predict()` returns the **central (medoid)** prediction by default; pass `raw=True` for the full sample cloud (the
-flow is a full conditional density, not a point estimate).
-
+`predict()` returns the **central** prediction by default: the flow's mode, i.e. the base Gaussian's centre pushed
+through the inverse flow. It is deterministic, and all our v1.4 tests and isochrones use it.
+- `method="medoid"` gives the medoid of random draws, the default before 2026-11-18.
+- `raw=True` gives the full sample cloud (the flow is a conditional density, not a point estimate).
 
 ## Make an isochrone
 
-`isochrone_W.py` builds a fixed-age isochrone with the exact recipe behind our cluster figures (age-inversion backbone +
-the flow's mode -- see the file's docstring for why each step is done the way it is):
+`isochrone_W.py` builds a fixed-age isochrone with the exact recipe behind our cluster figures: an age-inversion
+backbone (solve for the mass at each EEP), then the flow's mode. The file's docstring explains why each step is done the
+way it is.
 
 ```bash
-python isochrone_W.py --age 12.5 --set FeH=-2.27 --plot iso.png     # metal-poor, 12.5 Gyr
+python isochrone_W.py --age 12.5 --set FeH=-2.27 --plot iso.png     # metal-poor, 12.5 Gyr, W v1.4
+python isochrone_W.py --age 12.5 --age-head data/model/DSEE_W_v14/age_head_v7.pt --out iso.npz
 ```
 ```python
 from isochrone_W import w_isochrone, WEmulator, AgeHead
-iso = w_isochrone(WEmulator(), AgeHead(), WEmulator().fmt["label_default"], age_gyr=12.5)   # dict: eep, mass, log_Teff, log_L, ...
+W = WEmulator(); iso = w_isochrone(W, AgeHead(), W.fmt["label_default"], age_gyr=12.5)   # dict: eep, mass, log_Teff, ...
 ```
+
+Checked 2026-11-18: for W v1.4 this reproduces the production pipeline exactly. On NGC 6791 at 8 Gyr (2,335 points) the
+masses, log Teff and log L agree to 0. For v12 the results are identical to the previous version of this file.
 
 ## Install the full package (optional)
 
@@ -68,8 +85,11 @@ pip install -e .          # from this directory (reads setup.py)
 
 ## Notes
 
-- EEPs run 202–605 (the trained range); 491 is the RGB base, 580+ is the upper giant branch.
-- Physics inputs are named in `data/format/.../label_header`; `label_default` gives sensible defaults, and
+- **EEP ranges.**
+  - v1.4: 202–1055. 202 = ZAMS, 454 = TAMS, 626 = RGB base, 1017 = start of He burning (log(L_He/L) = −4),
+    1055 = RGB tip.
+  - v1.2: 202–605. 491 = RGB base, 580+ = upper giant branch.
+- **Physics inputs** are named in the format's `label_header`. `label_default` gives sensible defaults, and
   `--set NAME=VALUE` overrides individual ones.
-- W drops 6 physics columns that don't affect the tracks; `predict_W.py` handles that automatically (it builds the
-  full 24-column context and selects the 18 W uses, from `config.json`'s `label_take`).
+- **Dropped inputs.** W drops 6 physics columns that don't affect the tracks. `predict_W.py` handles that
+  automatically: it builds the full 24-column context and selects the 18 W uses (`label_take` in the checkpoint).

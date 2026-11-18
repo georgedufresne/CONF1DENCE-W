@@ -20,7 +20,13 @@ the quality comes from doing each in its well-conditioned direction:
 EEP conditioning is why none of this blows up: every (physics, EEP, mass) triple is a valid point by construction, so
 there is no "dead star" extrapolation the way an age-conditioned emulator has past the tip.
 
-  python isochrone_W.py --age 12.5 --plot iso.png                 # default physics, 12.5 Gyr
+Version differences (both reproduce the production code in dsee1/gen_iso.py + iso_eval.py):
+  v14 (default)  EEP 202-1055 on the pyeep-1.4 grid (0.5 steps, 0.05 over EEP 202-240, 0.1 over 1017-1055) and the
+                 gap tolerance tol=5: on the upper RGB the isochrone mass is flat to ~1e-4 Msun, so a root one or a few
+                 mass steps above the running cap is kept and clamped (monotonicity anchored at the tip).
+  v12            EEP 202-605, 280 evenly spaced EEPs, tol=0 (the October recipe).
+
+  python isochrone_W.py --age 12.5 --plot iso.png                 # default physics, 12.5 Gyr, W v1.4
   python isochrone_W.py --age 12.5 --set FeH=-2.27 --out iso.npz  # metal-poor (M15-like)
 
   from isochrone_W import w_isochrone, WEmulator, AgeHead
@@ -29,36 +35,44 @@ there is no "dead star" extrapolation the way an age-conditioned emulator has pa
 """
 from __future__ import annotations
 import argparse, numpy as np, torch
-from predict_W import WEmulator, AgeHead, _inv_col
-
-EEP_LO, EEP_HI = 202.0, 605.0        # trained EEP range (202 = ZAMS ... 491 = RGB base ... 605 = RGB tip)
+from predict_W import WEmulator, AgeHead, DEFAULT_VERSION, MODELS
 
 
 @torch.no_grad()
 def central_mode(W, eep, mass, phys):
     """W's MODE (z = 0 through the inverse flow) at each (eep, mass); deterministic -> smooth. Returns a dict of the 6
     outputs in physical units."""
-    ctx = W._context(phys, np.asarray(eep, float), np.asarray(mass, float))      # normalised, already sliced to label_take
-    z = W.flow(ctx).transform.inv(torch.zeros(len(ctx), W.cfg["n_features"], device=W.dev)).cpu().numpy()
-    out = {}
-    for j, (nm, sc, sp) in enumerate(zip(W.dh, W.fmt["data_scaler"], W.fmt["data_scale"])):
-        out[nm] = _inv_col(np.clip(z[:, j], -0.5, 1.5), sc, sp)
+    out = W.predict(np.asarray(eep, float), np.asarray(mass, float), phys=phys, method="central")
+    out.pop("EEP", None); out.pop("mass", None)
     return out
 
 
-def age_inversion(ah, phys22, age_gyr, mlo=0.10, mhi=2.5, nm=1200, neep=280, nbis=44):
-    """At each EEP solve age(EEP, mass) = age_gyr for the mass. Returns (mass, eep), mass strictly increasing with EEP.
-    Faithful port of the production routine (bracket a DESCENDING root, bisect, enforce monotonic mass)."""
+def eep_grid(ah, neep=280):
+    """The EEP grid the backbone is solved on: the pyeep-1.4 grid for a 202-1055 age head, else neep even steps."""
+    lo, hi = ah.eep_lo, ah.eep_hi
+    if hi > 700:                                                  # v1.4 tags (gen_iso.eep_grid_v14)
+        g = np.concatenate([np.arange(lo, hi, 0.5), np.arange(lo, 240, 0.05), np.arange(1017, hi, 0.1), [hi]])
+        return np.unique(np.round(g, 4))
+    return np.linspace(lo, hi, neep)
+
+
+def age_inversion(ah, phys22, age_gyr, mlo=0.10, mhi=2.5, nm=1200, neep=280, nbis=44, eg=None, tol=0, chunk=256):
+    """At each EEP solve age(EEP, mass) = age_gyr for the mass. Returns (mass, eep), mass non-decreasing with EEP.
+    Faithful port of the production routine (dsee1/gen_iso.build): bracket a DESCENDING root, bisect, enforce monotonic
+    mass; tol > 0 keeps a root up to `tol` mass steps above the running cap (clamped) and anchors monotonicity at the tip."""
     phys22 = np.asarray(phys22, float)[:len(ah.theta)]
     tgt = np.log10(age_gyr * 1e9)
-    eg = np.linspace(EEP_LO, EEP_HI, neep); mg = np.linspace(mlo, mhi, nm)
-    E = np.repeat(eg, nm); M = np.tile(mg, neep)
-    F = ah.log_age(E, M, phys22).reshape(neep, nm) - tgt          # + = too old, - = too young
+    eg = eep_grid(ah, neep) if eg is None else np.asarray(eg, float); neep = len(eg); mg = np.linspace(mlo, mhi, nm)
+    F = np.concatenate([ah.log_age(np.repeat(eg[i:i + chunk], nm), np.tile(mg, len(eg[i:i + chunk])), phys22).reshape(-1, nm)
+                        for i in range(0, neep, chunk)]) - tgt   # + = too old, - = too young
     desc = (F[:, :-1] > 0) & (F[:, 1:] <= 0)                      # age crosses the target going + -> - (a real star)
     sel = np.full(neep, -1, int); cap = nm - 2                    # walk EEP down from the tip; mass must not increase
     for r in range(neep - 1, -1, -1):
-        c = np.nonzero(desc[r])[0]; c = c[c <= cap]
-        if len(c) == 0: continue
+        c0 = np.nonzero(desc[r])[0]; c = c0[c0 <= cap]
+        if len(c) == 0:
+            a = c0[(c0 > cap) & (c0 <= cap + tol)]                # just above the cap: keep (clamped below), cap unchanged
+            if len(a): sel[r] = a[0]
+            continue
         sel[r] = c[-1]; cap = c[-1]
     rows = np.nonzero(sel >= 0)[0]
     if len(rows) == 0:
@@ -68,14 +82,18 @@ def age_inversion(ah, phys22, age_gyr, mlo=0.10, mhi=2.5, nm=1200, neep=280, nbi
         mid = 0.5 * (lo + hi); fm = ah.log_age(e, mid, phys22) - tgt
         same = np.sign(fm) == np.sign(flo)
         lo = np.where(same, mid, lo); hi = np.where(same, hi, mid); flo = np.where(same, fm, flo)
-    m = np.maximum.accumulate(0.5 * (lo + hi))                   # enforce the known monotonicity
+    m = 0.5 * (lo + hi)
+    m = np.maximum.accumulate(m) if tol == 0 else np.minimum.accumulate(m[::-1])[::-1]   # tol > 0: anchor at the tip
     ok = (m > mlo + 1e-6) & (m < mhi - 1e-6)
     return m[ok], e[ok]
 
 
 def w_isochrone(W, ah, phys, age_gyr, **kw):
     """The full isochrone: backbone (age inversion) + W's mode at each point. phys = 24-value label vector
-    (label_header order); only the 22 physics entries are used, EEP/mass are filled per point."""
+    (label_header order); only the 22 physics entries are used, EEP/mass are filled per point. For a v1.4 age head the
+    production defaults (pyeep-1.4 EEP grid, tol=5) are used unless given in kw."""
+    if ah.eep_hi > 700:
+        kw.setdefault("tol", 5)
     mass, eep = age_inversion(ah, phys[:22], age_gyr, **kw)
     iso = {"age_Gyr": float(age_gyr), "eep": eep, "mass": mass}
     if len(eep):
@@ -101,23 +119,27 @@ def plot_isochrone(iso, path, label=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--age", type=float, required=True, help="isochrone age in Gyr")
+    ap.add_argument("--version", default=DEFAULT_VERSION, choices=sorted(MODELS), help="which W (default v14)")
+    ap.add_argument("--age-head", default=None, help="age-head checkpoint (default: the version's, v1.4: age_head_v6.pt)")
     ap.add_argument("--set", nargs="*", default=[], help="physics overrides NAME=VALUE (names from the format label_header)")
-    ap.add_argument("--neep", type=int, default=280); ap.add_argument("--nmass", type=int, default=1200)
+    ap.add_argument("--neep", type=int, default=280, help="v12 only: number of EEPs (v14 uses the pyeep-1.4 grid)")
+    ap.add_argument("--nmass", type=int, default=1200)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--out", default=None, help="write the isochrone to an .npz")
     ap.add_argument("--plot", default=None, help="write a PNG of the isochrone")
     a = ap.parse_args()
-    W = WEmulator(device=a.device); ah = AgeHead(device=a.device)
+    W = WEmulator(device=a.device, version=a.version); ah = AgeHead(a.age_head, device=a.device, version=a.version)
     phys = list(W.fmt.get("label_default", [0.0] * len(W.lh)))
     for kv in a.set:
         nm, val = kv.split("="); phys[W.lh.index(nm.strip())] = float(val)
     iso = w_isochrone(W, ah, phys, a.age, neep=a.neep, nm=a.nmass)
     if not len(iso["eep"]):
         print("# no isochrone: the age head found no valid mass at this age/physics"); return
-    print(f"# W isochrone, {a.age:.2f} Gyr, [Fe/H]={phys[0]:+.3f};  {len(iso['eep'])} points (EEP {iso['eep'][0]:.0f}..{iso['eep'][-1]:.0f})")
+    print(f"# W {a.version} isochrone, {a.age:.2f} Gyr, [Fe/H]={phys[0]:+.3f};  {len(iso['eep'])} points "
+          f"(EEP {iso['eep'][0]:.0f}..{iso['eep'][-1]:.0f})")
     print("# EEP  mass  log_Teff  log_L  log_g  log_R")
     for i in range(0, len(iso["eep"]), max(1, len(iso["eep"]) // 25)):
-        print(f"  {iso['eep'][i]:5.0f}  {iso['mass'][i]:.4f}  {iso['log_Teff'][i]:.4f}  {iso['log_L'][i]:+.4f}  {iso['log_g'][i]:+.3f}  {iso['log_R'][i]:+.3f}")
+        print(f"  {iso['eep'][i]:7.2f}  {iso['mass'][i]:.4f}  {iso['log_Teff'][i]:.4f}  {iso['log_L'][i]:+.4f}  {iso['log_g'][i]:+.3f}  {iso['log_R'][i]:+.3f}")
     if a.out:
         np.savez(a.out, **iso); print(f"# wrote {a.out}")
     if a.plot:
