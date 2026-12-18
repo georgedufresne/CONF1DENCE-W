@@ -1,8 +1,9 @@
-# W v1.4 ("DSEE v2")
+# W v1.4 ("DSEE v2"), checkpoint "W ext"
 
 **W v1.4** is the EEP-conditioned DSEE emulator trained on the pyeep-1.4 EEP tags: a conditional neural spline flow
-(zuko NSF). It is called "DSEE v2" in our write-ups. This is an **interim checkpoint**: 191 of the planned 350 GPU-hours,
-taken on 2026-11-17. It will be replaced when training finishes.
+(zuko NSF). It is called "DSEE v2" in our write-ups. Since 2026-12-18 `W_v14.pt` holds **W ext**, the final model.
+It replaces the interim 2026-11-17 checkpoint (191 GPU-h), which is still in this repository's history at commit
+fcfac3c.
 
 | | |
 |---|---|
@@ -11,8 +12,8 @@ taken on 2026-11-17. It will be replaced when training finishes.
 | outputs | `log_Teff, log_g, log_L, log_R, center_he4, he_core_mass` |
 | EEP tags | pyeep 1.4 (isochrone-toolbox, commit f830e66), EEP 202–1055 |
 | format | `../../format/DSEE_mcdsep_eep14_format.json` (normalisation; required) |
-| checkpoint | `W_v14.pt`, step 11,921,525, 191.0 GPU-h (model weights + config + provenance; optimizer state removed) |
-| age heads | `age_head_v6.pt` (default), `age_head_v7.pt` (more accurate, see below) |
+| checkpoint | `W_v14.pt` = W ext, step 23,894,575, ~541 GPU-h (model weights + config + provenance; optimizer state removed) |
+| age heads | **`age_head_v8.pt` (default since 2026-12-18)**, `age_head_v7.pt`, `age_head_v6.pt` (the default before) |
 
 ## EEPs (pyeep 1.4)
 
@@ -39,67 +40,94 @@ The same EEP number marks the same evolutionary stage in every track.
   - The DSEP Monte Carlo grid in 839 parts.
   - Training: 755 parts, 5.14 M tracks, resampled uniform in EEP, 2.38e9 rows.
   - Validation: parts 357–398. Test: parts 399–419 and 818–838, never read in training.
-- **Run:** 2 GH200 GPUs; batch 16,384 per GPU (32,768 a step); bf16; Adam, lr 1e-4 with cosine decay over the planned
-  GPU-time; gradient clip 1.0.
-- **Checkpoint choice:** this is the run's latest checkpoint, not its lowest-validation-loss one. Validation loss
-  stopped improving after about 77 GPU-h, while the held-out accuracy kept improving.
+- **Stages:**
+  1. The long run: 2 GH200 GPUs, bf16, batch 32,768, Adam with cosine lr from 1e-4, 350 GPU-h.
+  2. A 1-hour fp32 fine-tune. bf16 had capped the model: validation NLL went from −36 to −44 within minutes.
+  3. A 48-hour, 4-GPU fp32 continuation, cosine lr from 1e-5 to 1e-6.
+- **Checkpoint choice:** the final snapshot. It was picked on validation (the central prediction's median error),
+  where it tied the run's lowest-validation-loss snapshot.
+- **Saturation:** a later warm restart gained only 0.7 % on validation and 0.8 % on the test shards (2026-12-14), so W
+  is saturated on this grid.
 
-## Accuracy (held-out data, this checkpoint)
+## Accuracy (held-out data)
 
-**Per snapshot.** 185 random test tracks, 589,702 snapshots, mass-stratified, model given each snapshot's own EEP:
+**Per point.** On the test shards (parts 399, 405, 412, 419, every 480th row: 152,424 rows), the model is given each
+row's own physics, EEP and mass. Median absolute error of the central prediction [mdex]:
 
-| 90th percentile of the absolute error | Δlog Teff | Δlog R | Δlog L | Δlog g | ΔAge |
+| | MS | turnoff | SGB | RGB | tip |
 |---|---|---|---|---|---|
-| W v1.4 (this model) | 0.0015 | 0.010 | 0.015 | 0.020 | 0.83 % |
-| published Table 3 of Ying et al. (2026), original DSEE | 0.006 | 0.048 | 0.075 | 0.096 | 1.06 % |
+| log Teff | 0.12 | 0.21 | 0.50 | 0.31 | 0.20 |
+| log L | 0.51 | 0.73 | 0.82 | 2.94 | 0.99 |
 
-- ΔAge uses the paper's method: the nearest of 10,000 emulated models in the 5 shared outputs, with ages from
-  `age_head_v6`.
-- Six independent 185-track draws agree to about ±15 %.
-- **Caution:** given the age instead of the EEP (through the age head), errors on the giant branch are large (log L
-  0.8 dex at the 90th percentile). At fixed mass, age barely changes along the RGB. Isochrones avoid this by solving
-  for the mass at each EEP (below).
+**Isochrones.** 115 published DSEP isochrones (29 physics sets × 1/5/9/12/14 Gyr, not in the training grid), built
+with `isochrone_W.py` and age head v8:
+- the per-isochrone RMS HR-plane distance to the published points has a median of 0.94 mdex and a 90th percentile of
+  2.13;
+- about 0.9 mdex of that is a systematic offset between the training grid and the published code version, shared by
+  every emulator we trained.
 
-**Isochrones.**
-- M15 at 13 Gyr, against the published DSEP Monte Carlo isochrones of Ying et al. (2024, Zenodo 13998637): the median
-  F606W − F814W colour agrees within 4 mmag from M_F606W = 0 to 7.5, against a 13–80 mmag spread across the physics
-  sets. The sets compared are those whose published photometry uses the same bolometric corrections.
-- Cluster isochrone tests, median RMS distance to the published isochrones (2026-11-17):
+## Age heads and masses along isochrones (read this for star-count work)
 
-  | cluster | age | physics | RMS |
+W predicts a star's position along a track at a given EEP. An isochrone needs the MASS at each EEP for a given age.
+`isochrone_W.py` gets it by inverting an age head, (physics, mass, EEP) → log age.
+
+**Fits that use star counts depend on this mass.** Synthetic-CMD fits, luminosity functions and number ratios weight
+each point by the IMF times the mass interval along the isochrone. After the turnoff the mass changes by only ~3 % up
+to 1.5 dex above it. So a 0.2 % mass error is almost invisible in the HR plane but moves the post-turnoff counts by
+several percent, and with them the fitted age.
+
+**Example:** DSEP test isochrone 30001, [Fe/H] −2.35 (M30-like).
+- **The measure:** the Salpeter count ratio N(turnoff → L_TO + 1.5 dex) / N(upper main sequence), relative error
+  against the published isochrone. The age equivalent uses the published isochrones' own change of that ratio with
+  age.
+
+  | head | 5 Gyr | 9 Gyr | age equivalent |
   |---|---|---|---|
-  | NGC 6791 | 8 Gyr | default | 0.72 mdex |
-  | 47 Tuc | 12 Gyr | default | 2.12 mdex |
-  | M15 | 14 Gyr | the files' own | 1.01 mdex |
+  | `age_head_v6.pt` (default before 2026-12-18) | −6.3 % | −3.7 % | −3.4 / −2.2 Gyr: fits come out 2–3 Gyr too OLD |
+  | **`age_head_v8.pt` (default now)** | −1.4 % | +0.3 % | −0.8 / +0.2 Gyr |
 
-## Age heads
+- **Caveat:** this is ONE test isochrone, the first of a study over all 115. Until that study is in, re-check any
+  star-count age against real tracks before relying on it.
+- **Earlier results:** ages fitted with v6 should be redone with v8.
 
-Both use the same calling convention (see `predict_W.AgeHead`). The EEP enters as (EEP − 202)/853, taken from the
-head's own `eep_span`.
+**The three heads:**
+- **v8** (default): a 512 × 5 MLP; 90th-percentile age error at the turnoff / SGB / RGB 1.96 / 1.64 / 1.37 mdex on
+  validation.
+- **v7:** about 15 % less accurate than v8.
+- **v6:** about twice v8's error. Kept for reproducing older results.
 
-- **`age_head_v6.pt`**, the default:
-  - MLP 512 × 5, trained on parts 0–356.
-  - 90th-percentile age error 4.4 / 3.2 / 2.7 mdex on the turnoff / subgiant branch / RGB.
-- **`age_head_v7.pt`**:
-  - Huber loss, more data (parts 0–356 and 420–817).
-  - About 40 % lower held-out age error: 2.3 / 1.9 / 1.6 mdex.
-  - Cluster isochrones change by only ±0.1 mdex, but per-track ages at fixed age are clearly better.
-  - Use it with `AgeHead("data/model/DSEE_W_v14/age_head_v7.pt")` or `isochrone_W.py --age-head ...`.
+**`AgeHead` reads every head type** our pipeline produces: plain MLPs (v4–v7), "v8", "v9", ensembles and boosted heads.
+Pass any checkpoint with `AgeHead("path/to/head.pt")` or `isochrone_W.py --age-head path/to/head.pt`.
+
+## The isochrone builder
+
+`isochrone_W.age_inversion` is a faithful port of the production routine `dsee1/gen_iso.build`. It brackets a
+descending root of age(mass) − target at each EEP, bisects it, and keeps mass non-decreasing along the isochrone.
+
+**Two guards were added on 2026-12-18.** Both are on by default, and both change nothing for v6, v7 or v8 on the 29
+cluster sets and the test isochrones checked.
+- **`near_cap`:** a spurious low-mass root high on the giant branch can no longer cap the mass for every lower EEP.
+- **`tip_anchor`:** the walk starts from the tip root consistent with the main sequence, not the tip's largest root.
+
+**Why they matter for newer heads:** without the guards, single heads of later generations dropped whole sections of
+some isochrones, at 4–92 mdex RMS. With them they match v8.
 
 ## Use
 
 ```bash
 python predict_W.py --eep 202:1055:1 --mass 0.85                 # a 0.85 Msun track, default physics
-python isochrone_W.py --age 12.5 --set FeH=-2.27 --plot iso.png  # a 12.5 Gyr isochrone
+python isochrone_W.py --age 12.5 --set FeH=-2.27 --plot iso.png  # a 12.5 Gyr isochrone (age head v8)
 ```
 
-The bundle reproduces the production code (dsee1 `iso_eval` / `gen_iso`) exactly. On NGC 6791 at 8 Gyr the isochrone
-masses, log Teff and log L agree to 0 (2,335 points).
+**Check against the production code** (dsee1 `iso_eval` / `gen_iso`), 2026-12-18: on two DSEP test isochrones (5 and
+12 Gyr) the isochrone EEPs, masses, log Teff and log L are identical. Ages are identical for every head type.
 
 ## Caveats
 
 - The training grid has **no real tracks below ~0.35 Msun**: those runs are one-row ZAMS stubs. Lower-main-sequence
   predictions there are extrapolations.
+- **Core overshooting and the high-temperature opacity are not applied** in the training grid. They are among the 22
+  inputs but have no effect.
 - Conductive opacity is stored as a perturbation in [−1, 1] (default 0.0). It is not a multiplier around 1, unlike the
   values in published varfeh files.
 - Physics convention matters when comparing with published isochrones. M15's files match their own varfeh physics,

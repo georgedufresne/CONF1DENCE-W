@@ -27,7 +27,7 @@ As a library:
   out = W.predict(eep=[300, 454, 626], mass=0.8)   # dict: log_Teff, log_L, ... (central predictions)
 """
 from __future__ import annotations
-import argparse, json, os, sys, warnings
+import argparse, json, math, os, sys, warnings
 import numpy as np, torch, zuko
 from torch import nn
 
@@ -43,7 +43,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 _M = os.path.join(HERE, "data", "model"); _F = os.path.join(HERE, "data", "format")
 MODELS = {
     "v14": dict(ckpt=os.path.join(_M, "DSEE_W_v14", "W_v14.pt"), fmt=os.path.join(_F, "DSEE_mcdsep_eep14_format.json"),
-                age=os.path.join(_M, "DSEE_W_v14", "age_head_v6.pt"), eep=(202.0, 1055.0)),
+                age=os.path.join(_M, "DSEE_W_v14", "age_head_v8.pt"), eep=(202.0, 1055.0)),
     "v12": dict(ckpt=os.path.join(_M, "DSEE_W_eep", "best_rmse.pt"), fmt=os.path.join(_F, "DSEE_mcdsep_eep_format.json"),
                 age=os.path.join(_M, "DSEE_W_eep", "age_head_v4.pt"), eep=(202.0, 605.0)),
 }
@@ -137,10 +137,87 @@ class WEmulator:
         return out
 
 
+class _AgeHeadV8(nn.Module):
+    """dsee1/gen_iso.AgeHeadV8 (verbatim logic): kind "mlp" (a SiLU MLP) or "mono" (monotone in EEP by construction)."""
+    def __init__(s, d_in, hidden, layers, kind, mask, knots_norm=None):
+        super().__init__(); s.kind = kind
+        s.register_buffer("mask", torch.as_tensor(mask, dtype=torch.float32))
+        n_out = 1 if kind == "mlp" else len(knots_norm)
+        L = []; d = d_in if kind == "mlp" else d_in - 1
+        for _ in range(layers): L += [nn.Linear(d, hidden), nn.SiLU()]; d = hidden
+        L.append(nn.Linear(hidden, n_out)); s.net = nn.Sequential(*L)
+        if kind == "mono":
+            s.register_buffer("knots", torch.as_tensor(knots_norm, dtype=torch.float32))
+
+    def forward(s, x):
+        x = x * s.mask
+        if s.kind == "mlp": return s.net(x)
+        o = s.net(x[:, :-1]); a = o[:, :1]; inc = nn.functional.softplus(o[:, 1:]) + 1e-6
+        cum = torch.cat([torch.zeros_like(a), torch.cumsum(inc, 1)], 1)
+        e = x[:, -1].clamp(0, 1); k = torch.searchsorted(s.knots, e.contiguous()).clamp(1, len(s.knots) - 1)
+        k0 = k - 1; u0 = s.knots[k0]; u1 = s.knots[k]; w = ((e - u0) / (u1 - u0)).unsqueeze(1)
+        c0 = cum.gather(1, k0.unsqueeze(1)); c1 = cum.gather(1, k.unsqueeze(1))
+        return a + c0 + w * (c1 - c0)
+
+
+class _AgeHeadV9(nn.Module):
+    """dsee1/gen_iso.AgeHeadV9 (verbatim logic): optional Fourier features of EEP, plain or residual MLP."""
+    def __init__(s, d_in, hidden, layers, kind, mask, n_freq=0):
+        super().__init__(); s.kind = kind; s.n_freq = n_freq
+        s.register_buffer("mask", torch.as_tensor(mask, dtype=torch.float32))
+        s.register_buffer("freq", math.pi * 2.0 ** torch.arange(n_freq, dtype=torch.float32))
+        d = d_in + 2 * n_freq
+        if kind == "mlp":
+            L = []
+            for _ in range(layers): L += [nn.Linear(d, hidden), nn.SiLU()]; d = hidden
+            L.append(nn.Linear(hidden, 1)); s.net = nn.Sequential(*L)
+        else:
+            s.inp = nn.Linear(d, hidden)
+            s.blocks = nn.ModuleList([nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, hidden), nn.SiLU(),
+                                                    nn.Linear(hidden, hidden)) for _ in range(layers)])
+            s.out = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, 1))
+
+    def forward(s, x):
+        x = x * s.mask
+        if s.n_freq:
+            a = x[:, -1:] * s.freq; x = torch.cat([x, torch.sin(a), torch.cos(a)], 1)
+        if s.kind == "mlp": return s.net(x)
+        h = s.inp(x)
+        for b in s.blocks: h = h + b(h)
+        return s.out(h)
+
+
+class _Ensemble(nn.Module):
+    def __init__(s, members): super().__init__(); s.members = nn.ModuleList(members)
+    def forward(s, x): return torch.stack([m(x) for m in s.members]).mean(0)
+
+
+class _Boost(nn.Module):
+    """dsee1/gen_iso.AgeHeadBoost: a frozen base head (any type) + a corrector trained on its residuals:
+    output = base(x) + rs * corrector(x), in the base's normalized units."""
+    def __init__(s, base, corr, rs): super().__init__(); s.base = base; s.corr = corr; s.rs = float(rs)
+    def forward(s, x): return s.base(x) + s.rs * s.corr(x)
+
+
+def _head_net(ck):
+    """Any age-head checkpoint -> its network: v4/v6/v7 plain MLP, "v8", "v9", "ensemble" (mean of members) and
+    "boost" (base + corrector); ensembles and boosts may nest. Same logic as dsee1/gen_iso._age_head_net."""
+    if ck.get("arch") == "ensemble": return _Ensemble([_head_net(m) for m in ck["members"]])
+    if ck.get("arch") == "boost":
+        net = _Boost(_head_net(ck["base"]), _AgeHeadV9(**ck["corr_kw"]), ck["rs"]); net.corr.load_state_dict(ck["state_dict"]); return net
+    if ck.get("arch") == "v8": net = _AgeHeadV8(**ck["arch_kw"])
+    elif ck.get("arch") == "v9": net = _AgeHeadV9(**ck["arch_kw"])
+    else:                                                          # v6 / v7: plain SiLU MLP
+        L, d = [], len(ck["theta"]) + 2
+        for _ in range(ck["layers"]): L += [nn.Linear(d, ck["hidden"]), nn.SiLU()]; d = ck["hidden"]
+        L.append(nn.Linear(ck["hidden"], 1)); net = nn.Sequential(*L)
+    net.load_state_dict(ck["state_dict"]); return net
+
+
 class AgeHead:
     """Stellar age for the W emulator: W predicts a star's POSITION along a track, this gives the matching log age.
 
-    It is a plain MLP (SiLU) with this EXACT input/output convention -- the one thing you must get right:
+    Every head uses this EXACT input/output convention -- the one thing you must get right:
 
       input x (length 24) =
           [ (theta[i] - mu[i]) / sd[i]  for the 22 physics params, in label_header[:22] order ]   # physics FIRST,
@@ -148,8 +225,9 @@ class AgeHead:
           + [ (EEP - lo) / (hi - lo) ]   with (lo, hi) = the head's eep_span                     # head's OWN mu/sd,
       output  = net(x) * ys + ym   =   log10(age / years)                                          # then mass, then EEP
 
-    eep_span is (202, 1055) for the v1.4 heads (v6, v7) and (202, 605) for the older v4 head (which predates the key).
-    mu, sd, ys, ym, the 22 physics names (`theta`) and the MLP shape (`layers`, `hidden`) all live in the checkpoint.
+    eep_span is (202, 1055) for the v1.4 heads and (202, 605) for the older v4 head (which predates the key).
+    mu, sd, ys, ym, the 22 physics names (`theta`) and the network all live in the checkpoint; the network may be a
+    plain MLP (v4, v6, v7), "v8", "v9", an "ensemble" (mean of several heads) or a "boost" (a head + a corrector).
     The usual mistake is to feed raw or format-normalised physics instead of (theta-mu)/sd: the net then sees ~its mean
     and returns ~10**ym for every star, which looks monotonic but is wrong by ~10x. EEP and mass go at the END.
     (theta == label_header[:22], so the physics vector is the same one predict_W uses.)
@@ -157,14 +235,9 @@ class AgeHead:
 
     def __init__(self, ckpt=None, device="cpu", version=DEFAULT_VERSION):
         ckpt = ckpt or MODELS[version]["age"]
-        self.dev = torch.device(device)
+        self.dev = torch.device(device); self.path = ckpt
         ck = torch.load(ckpt, map_location=self.dev, weights_only=False)
-        d = len(ck["theta"]) + 2; L = []
-        for _ in range(ck["layers"]):
-            L += [nn.Linear(d, ck["hidden"]), nn.SiLU()]; d = ck["hidden"]
-        L.append(nn.Linear(ck["hidden"], 1))
-        net = nn.Sequential(*L); net.load_state_dict(ck["state_dict"]); net.to(self.dev).eval()
-        self.net = net; self.theta = list(ck["theta"])
+        self.net = _head_net(ck).to(self.dev).eval(); self.theta = list(ck["theta"])
         self.mu = np.asarray(ck["mu"], float); self.sd = np.asarray(ck["sd"], float)
         self.ys = float(ck["ys"]); self.ym = float(ck["ym"])
         self.eep_lo, self.eep_hi = (float(x) for x in ck.get("eep_span", (202.0, 605.0)))

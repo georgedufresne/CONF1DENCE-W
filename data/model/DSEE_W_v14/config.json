@@ -1,5 +1,5 @@
 {
-  "name": "W v1.4",
+  "name": "W v1.4 (W ext)",
   "also_called": "DSEE v2",
   "arch": "nsf (zuko NSF)",
   "zuko": "1.2.0",
@@ -29,10 +29,10 @@
     22,
     23
   ],
-  "global_step": 11921525,
-  "gpu_hours": 191.0,
-  "planned_gpu_hours": 350,
-  "checkpoint_date": "2026-11-17",
+  "global_step": 23894575,
+  "gpu_hours": 541.0,
+  "planned_gpu_hours": 541.0,
+  "checkpoint_date": "2026-12-08",
   "tags": "pyeep-1.4 (isochrone-toolbox f830e66)",
   "eep_span": [
     202.0,
@@ -69,8 +69,12 @@
   ],
   "format": "data/format/DSEE_mcdsep_eep14_format.json",
   "age_heads": {
-    "default": "age_head_v6.pt",
-    "better": "age_head_v7.pt"
+    "default": "age_head_v8.pt",
+    "older": [
+      "age_head_v7.pt",
+      "age_head_v6.pt"
+    ]
   },
-  "source_sha256": "630d1992a452397cba59396d20ea726327e400546363c8a5bbb0f0e4698f7bcf"
+  "source_sha256": "8818f8ef2b9dbc71cc1b94990180550789f9886389d74fd5eaae057aa50c8d56",
+  "training": "350-GPU-h long run (bf16) -> 1 h fp32 fine-tune -> 48 h x 4 GPU fp32 continuation (cosine 1e-5 -> 1e-6); final snapshot, picked on validation"
 }

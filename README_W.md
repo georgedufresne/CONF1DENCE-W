@@ -10,7 +10,7 @@ W is the EEP-conditioned DSEE emulator, a conditional neural spline flow. It map
 
 | `version` | model | EEP tags / range | weights | age head |
 |---|---|---|---|---|
-| **`v14`** (default) | **W v1.4 ("DSEE v2")**, the long run, 191 of 350 GPU-h (2026-11-17) | pyeep 1.4, EEP 202–1055 (ZAMS → RGB tip) | `data/model/DSEE_W_v14/W_v14.pt` | `age_head_v6.pt` (or `_v7`) |
+| **`v14`** (default) | **W v1.4 ("DSEE v2"), checkpoint "W ext"**: the final model, ~541 GPU-h (2026-12-08) | pyeep 1.4, EEP 202–1055 (ZAMS → RGB tip) | `data/model/DSEE_W_v14/W_v14.pt` | **`age_head_v8.pt`** (v6, v7 kept) |
 | `v12` | W on the pyeep-1.2 tags (October 2026) | pyeep 1.2, EEP 202–605 | `data/model/DSEE_W_eep/best_rmse.pt` | `age_head_v4.pt` |
 
 The two use different EEP numbering, so a model always goes with its own format file and age head. `version=` does
@@ -22,7 +22,7 @@ that for you. Details, accuracy and caveats: `data/model/DSEE_W_v14/README.md` (
 ```
 predict_W.py                         stand-alone loader + predictor (only needs torch, zuko, numpy)
 isochrone_W.py                       fixed-age isochrones, the exact production recipe
-data/model/DSEE_W_v14/               W v1.4: W_v14.pt, age_head_v6.pt, age_head_v7.pt, config.json, README.md
+data/model/DSEE_W_v14/               W v1.4: W_v14.pt (W ext), age_head_v8.pt (default), _v7, _v6, config.json, README.md
 data/model/DSEE_W_eep/               W (pyeep 1.2): best_rmse.pt, age_head_v4.pt, config.json, README.md
 data/format/DSEE_mcdsep_eep14_format.json   normalisation for v1.4 (required)
 data/format/DSEE_mcdsep_eep_format.json     normalisation for v1.2 (required)
@@ -58,6 +58,16 @@ through the inverse flow. It is deterministic, and all our v1.4 tests and isochr
 - `method="medoid"` gives the medoid of random draws, the default before 2026-11-18.
 - `raw=True` gives the full sample cloud (the flow is a conditional density, not a point estimate).
 
+## Update 2026-12-18: final W, better age head (important for star-count fits)
+
+- **W:** `W_v14.pt` is now **W ext**, the final W v1.4 model, replacing the interim 11-17 checkpoint.
+- **Age head:** the default is now **`age_head_v8.pt`** (was v6). The age head sets the MASS at each isochrone point.
+  - v6's mass errors (~0.2–0.5 %) are tiny in the HR plane but skew post-turnoff star counts.
+  - On an M30-like test isochrone that biased synthetic-CMD-style ages ~2–3 Gyr OLD; v8 cuts it to under ~1 Gyr.
+  - Redo star-count ages made with the old default. Details: `data/model/DSEE_W_v14/README.md`.
+- **Builder:** `isochrone_W.py` has two guards against spurious age-head roots (no change for v6–v8).
+- **Head types:** `AgeHead` loads every head type of the pipeline (v4–v9, ensembles, boosted heads).
+
 ## Make an isochrone
 
 `isochrone_W.py` builds a fixed-age isochrone with the exact recipe behind our cluster figures: an age-inversion
@@ -66,15 +76,15 @@ way it is.
 
 ```bash
 python isochrone_W.py --age 12.5 --set FeH=-2.27 --plot iso.png     # metal-poor, 12.5 Gyr, W v1.4
-python isochrone_W.py --age 12.5 --age-head data/model/DSEE_W_v14/age_head_v7.pt --out iso.npz
+python isochrone_W.py --age 12.5 --age-head data/model/DSEE_W_v14/age_head_v6.pt --out iso.npz   # an older head
 ```
 ```python
 from isochrone_W import w_isochrone, WEmulator, AgeHead
 W = WEmulator(); iso = w_isochrone(W, AgeHead(), W.fmt["label_default"], age_gyr=12.5)   # dict: eep, mass, log_Teff, ...
 ```
 
-Checked 2026-11-18: for W v1.4 this reproduces the production pipeline exactly. On NGC 6791 at 8 Gyr (2,335 points) the
-masses, log Teff and log L agree to 0. For v12 the results are identical to the previous version of this file.
+Checked 2026-12-18 (W ext, age head v8): this reproduces the production pipeline exactly. On two DSEP test isochrones (5 and
+12 Gyr) the EEPs, masses, log Teff and log L are identical.
 
 ## Install the full package (optional)
 

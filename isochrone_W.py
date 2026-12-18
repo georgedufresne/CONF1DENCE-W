@@ -56,10 +56,19 @@ def eep_grid(ah, neep=280):
     return np.linspace(lo, hi, neep)
 
 
-def age_inversion(ah, phys22, age_gyr, mlo=0.10, mhi=2.5, nm=1200, neep=280, nbis=44, eg=None, tol=0, chunk=256):
+def age_inversion(ah, phys22, age_gyr, mlo=0.10, mhi=2.5, nm=1200, neep=280, nbis=44, eg=None, tol=0, chunk=256,
+                  near_cap=True, tip_anchor=True):
     """At each EEP solve age(EEP, mass) = age_gyr for the mass. Returns (mass, eep), mass non-decreasing with EEP.
     Faithful port of the production routine (dsee1/gen_iso.build): bracket a DESCENDING root, bisect, enforce monotonic
-    mass; tol > 0 keeps a root up to `tol` mass steps above the running cap (clamped) and anchors monotonicity at the tip."""
+    mass; tol > 0 keeps a root up to `tol` mass steps above the running cap (clamped) and anchors monotonicity at the tip.
+    Two guards against spurious roots of an age head (added 2026-12-18, = gen_iso.build of 2026-12-14; they change
+    nothing for the v6/v7/v8 heads on the 29 cluster sets and the DSEP4 test isochrones checked):
+      near_cap    (tol > 0) a row whose best root below the cap is more than `tol` steps down but which has a root within
+                  `tol` steps above it takes the near-cap root (clamped), instead of collapsing the cap onto a spurious
+                  low-mass root;
+      tip_anchor  the walk starts from the smallest tip root at or above the mass of a main-sequence row (EEP 250-420)
+                  with a single root, not from the tip's largest root (a spurious high-mass root there sent whole giant
+                  branches onto the wrong mass)."""
     phys22 = np.asarray(phys22, float)[:len(ah.theta)]
     tgt = np.log10(age_gyr * 1e9)
     eg = eep_grid(ah, neep) if eg is None else np.asarray(eg, float); neep = len(eg); mg = np.linspace(mlo, mhi, nm)
@@ -67,12 +76,20 @@ def age_inversion(ah, phys22, age_gyr, mlo=0.10, mhi=2.5, nm=1200, neep=280, nbi
                         for i in range(0, neep, chunk)]) - tgt   # + = too old, - = too young
     desc = (F[:, :-1] > 0) & (F[:, 1:] <= 0)                      # age crosses the target going + -> - (a real star)
     sel = np.full(neep, -1, int); cap = nm - 2                    # walk EEP down from the tip; mass must not increase
+    if tip_anchor:
+        nr = desc.sum(1); one = np.nonzero((nr == 1) & (eg >= 250) & (eg <= 420))[0]; top = np.nonzero(nr > 0)[0]
+        if len(one) and len(top):
+            ja = np.nonzero(desc[one[np.argmin(np.abs(eg[one] - 300.0))]])[0][0]
+            rt = np.nonzero(desc[top[-1]])[0]; up = rt[rt >= ja]
+            if len(up) and up[0] != rt[rt <= cap][-1]: cap = up[0]
     for r in range(neep - 1, -1, -1):
         c0 = np.nonzero(desc[r])[0]; c = c0[c0 <= cap]
+        a = c0[(c0 > cap) & (c0 <= cap + tol)]                    # just above the cap: keep (clamped below), cap unchanged
         if len(c) == 0:
-            a = c0[(c0 > cap) & (c0 <= cap + tol)]                # just above the cap: keep (clamped below), cap unchanged
             if len(a): sel[r] = a[0]
             continue
+        if near_cap and len(a) and cap - c[-1] > tol:            # a far jump down vs a root at the cap: trust the cap
+            sel[r] = a[0]; continue
         sel[r] = c[-1]; cap = c[-1]
     rows = np.nonzero(sel >= 0)[0]
     if len(rows) == 0:
@@ -120,7 +137,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--age", type=float, required=True, help="isochrone age in Gyr")
     ap.add_argument("--version", default=DEFAULT_VERSION, choices=sorted(MODELS), help="which W (default v14)")
-    ap.add_argument("--age-head", default=None, help="age-head checkpoint (default: the version's, v1.4: age_head_v6.pt)")
+    ap.add_argument("--age-head", default=None, help="age-head checkpoint (default: the version's, v1.4: age_head_v8.pt)")
     ap.add_argument("--set", nargs="*", default=[], help="physics overrides NAME=VALUE (names from the format label_header)")
     ap.add_argument("--neep", type=int, default=280, help="v12 only: number of EEPs (v14 uses the pyeep-1.4 grid)")
     ap.add_argument("--nmass", type=int, default=1200)
