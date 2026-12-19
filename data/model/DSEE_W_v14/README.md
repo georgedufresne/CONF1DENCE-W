@@ -76,25 +76,32 @@ each point by the IMF times the mass interval along the isochrone. After the tur
 to 1.5 dex above it. So a 0.2 % mass error is almost invisible in the HR plane but moves the post-turnoff counts by
 several percent, and with them the fitted age.
 
-**Example:** DSEP test isochrone 30001, [Fe/H] −2.35 (M30-like).
-- **The measure:** the Salpeter count ratio N(turnoff → L_TO + 1.5 dex) / N(upper main sequence), relative error
-  against the published isochrone. The age equivalent uses the published isochrones' own change of that ratio with
-  age.
+**Measured on 78 DSEP test isochrones of 9–14 Gyr** (2026-12-19; W ext with each head; the production builder).
+- **What the comparison counts:** the Salpeter count ratio N(turnoff → L_TO + 1.5 dex) / N(upper main sequence), and
+  the turnoff-to-giant-branch mass span, each against the published isochrone.
 
-  | head | 5 Gyr | 9 Gyr | age equivalent |
-  |---|---|---|---|
-  | `age_head_v6.pt` (default before 2026-12-18) | −6.3 % | −3.7 % | −3.4 / −2.2 Gyr: fits come out 2–3 Gyr too OLD |
-  | **`age_head_v8.pt` (default now)** | −1.4 % | +0.3 % | −0.8 / +0.2 Gyr |
+  | | count ratio | mass span | mass at fixed L, [Fe/H] < −1.5 | mass at fixed L, [Fe/H] ≥ −0.5 |
+  |---|---|---|---|---|
+  | median signed difference | −2.2 % | −2.2 % | −0.3 % | +0.5 % |
+  | 90th percentile of the absolute difference | ~5 % | ~6.5 % | | |
 
-- **Caveat:** this is ONE test isochrone, the first of a study over all 115. Until that study is in, re-check any
-  star-count age against real tracks before relying on it.
-- **Earlier results:** ages fitted with v6 should be redone with v8.
+- **These differences barely depend on the age head.**
+  - v6, v8 and the newer heads give nearly the same numbers.
+  - Their per-isochrone errors are strongly correlated (r = 0.80 between v6 and v8, 0.96 between v8 and a v10
+    ensemble).
+- **So they come from W and its training grid** versus the published DSEP version (different code version and physics
+  conventions), **not from the age head.**
+- A better age head does not remove them.
+- **Treat star-count ages from the emulator as carrying this systematic.** Check them against real tracks of the code
+  version you compare with.
+- **Correction:** the first version of this section (2026-12-18) read a 2–3 Gyr bias for v6 off a single test
+  isochrone. The full study does not support it.
 
 **The three heads:**
 - **v8** (default): a 512 × 5 MLP; 90th-percentile age error at the turnoff / SGB / RGB 1.96 / 1.64 / 1.37 mdex on
   validation.
 - **v7:** about 15 % less accurate than v8.
-- **v6:** about twice v8's error. Kept for reproducing older results.
+- **v6:** about twice v8's error in age. Kept for reproducing older results.
 
 **`AgeHead` reads every head type** our pipeline produces: plain MLPs (v4–v7), "v8", "v9", ensembles and boosted heads.
 Pass any checkpoint with `AgeHead("path/to/head.pt")` or `isochrone_W.py --age-head path/to/head.pt`.

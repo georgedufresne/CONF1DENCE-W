@@ -61,10 +61,11 @@ through the inverse flow. It is deterministic, and all our v1.4 tests and isochr
 ## Update 2026-12-18: final W, better age head (important for star-count fits)
 
 - **W:** `W_v14.pt` is now **W ext**, the final W v1.4 model, replacing the interim 11-17 checkpoint.
-- **Age head:** the default is now **`age_head_v8.pt`** (was v6). The age head sets the MASS at each isochrone point.
-  - v6's mass errors (~0.2–0.5 %) are tiny in the HR plane but skew post-turnoff star counts.
-  - On an M30-like test isochrone that biased synthetic-CMD-style ages ~2–3 Gyr OLD; v8 cuts it to under ~1 Gyr.
-  - Redo star-count ages made with the old default. Details: `data/model/DSEE_W_v14/README.md`.
+- **Age head:** the default is now **`age_head_v8.pt`** (was v6). Its ages are about twice as accurate.
+  - For star-count fits (synthetic CMDs, luminosity functions), see the model card's section on masses along
+    isochrones.
+  - Against published DSEP isochrones, the emulator's post-turnoff counts differ by a few percent whatever the head:
+    that comes from the training grid, not the age head.
 - **Builder:** `isochrone_W.py` has two guards against spurious age-head roots (no change for v6–v8).
 - **Head types:** `AgeHead` loads every head type of the pipeline (v4–v9, ensembles, boosted heads).
 
